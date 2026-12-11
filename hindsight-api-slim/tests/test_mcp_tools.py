@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -271,6 +272,8 @@ def mock_memory():
     # Only recall/reflect tools read from the resolver; update_bank now owns both
     # the profile and the config write, so its assertions belong on that mock.
     memory._config_resolver = MagicMock()
+    # Recall reads the bank's config for its timezone (default_timezone), UTC when unset.
+    memory._config_resolver.resolve_full_config = AsyncMock(return_value=SimpleNamespace(default_timezone=None))
 
     async def _update_bank(
         bank_id: str,
@@ -2934,6 +2937,30 @@ class TestRecallResponseSize:
         assert all("context" not in r for r in data["results"])
         assert data["source_facts"]["s1"]["context_ref"] == "c1"
         assert "context" not in data["source_facts"]["s1"]
+
+    @pytest.mark.parametrize("include_bank_id", [True, False])
+    async def test_recall_shows_times_in_the_bank_timezone(self, mock_memory, include_bank_id):
+        """#7431: an agent reads these dates, so they carry the bank's offset, not UTC's."""
+        mock_memory._config_resolver.resolve_full_config = AsyncMock(
+            return_value=SimpleNamespace(default_timezone="Asia/Seoul")
+        )
+        # A full KST day: 00:00 on 31 Jul is still 30 Jul in UTC.
+        fact = MemoryFact(
+            id="f1",
+            text="shift handover",
+            fact_type="experience",
+            occurred_start="2026-07-30T15:00:00+00:00",
+            occurred_end="2026-07-31T14:59:59+00:00",
+            mentioned_at="2026-07-31T00:00:00+00:00",
+        )
+        mock_memory.recall_async = AsyncMock(return_value=RecallResult(results=[fact]))
+        mcp = _make_mcp_server(mock_memory, {"recall"}, include_bank_id=include_bank_id)
+        out = await _tools(mcp)["recall"].fn(query="test")
+        data = json.loads(out) if isinstance(out, str) else out
+        [shown] = data["results"]
+        assert shown["occurred_start"] == "2026-07-31T00:00:00+09:00"
+        assert shown["occurred_end"] == "2026-07-31T23:59:59+09:00"
+        assert shown["mentioned_at"] == "2026-07-31T09:00:00+09:00"
 
     @pytest.mark.parametrize("include_bank_id", [True, False])
     async def test_recall_docs_say_max_tokens_counts_fact_text_only(self, mock_memory, include_bank_id):

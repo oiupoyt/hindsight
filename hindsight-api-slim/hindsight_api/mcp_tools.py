@@ -10,7 +10,7 @@ import logging
 import time
 from collections.abc import Awaitable, Iterable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone, tzinfo
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, get_args
 
 from fastmcp import FastMCP
@@ -39,7 +39,7 @@ from hindsight_api.engine.response_models import (
     TemporalWindow,
 )
 from hindsight_api.engine.search.tags import TagGroup, TagsMatch
-from hindsight_api.engine.stored_dates import is_placeholder_date
+from hindsight_api.engine.stored_dates import bank_timezone, finite_utc, is_placeholder_date
 from hindsight_api.extensions import OperationValidationError
 from hindsight_api.models import RequestContext
 from hindsight_api.pagination import TRIM_TO_PAGE, trim_to
@@ -1371,6 +1371,31 @@ class McpRecallFact(MemoryFact):
     context_ref: str | None = Field(None, description="Key of this fact's context in the response's 'contexts'")
 
 
+async def _bank_timezone(memory: MemoryEngine, bank_id: str, config: MCPToolsConfig) -> tzinfo:
+    """The bank's ``default_timezone``, the zone every time a model reads is shown in (#6441)."""
+    # resolve_full_config, not get_bank_config: the latter is the public dict, which
+    # bank_timezone cannot read a zone out of.
+    return bank_timezone(await memory._config_resolver.resolve_full_config(bank_id, _get_request_context(config)))
+
+
+def _in_zone(value: str | None, tz: tzinfo) -> str | None:
+    """``value`` as an ISO-8601 string with ``tz``'s offset; a value that does not parse is kept.
+
+    The offset stays explicit (``2026-07-31T00:00:00+09:00``), so the result is still a valid
+    absolute time for a caller that ignores the zone. A naive value is read as UTC, as stored
+    times are everywhere else, and a placeholder date stays unknown.
+    """
+    if value is None:
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return value
+    # finite_utc: a placeholder date (year 1 / 9999) is "unknown", not a time to shift.
+    finite = finite_utc(moment)
+    return finite.astimezone(tz).isoformat() if finite else value
+
+
 class McpRecallResult(RecallResult):
     """Recall as the agent receives it, with each distinct ``context`` sent once.
 
@@ -1383,6 +1408,10 @@ class McpRecallResult(RecallResult):
     on every fact made the response many times larger than its fact text (#5469). Each
     distinct string goes once into ``contexts``; a fact names its own by ``context_ref``.
     Only identical strings are merged, and the text is never changed.
+
+    Times are shown in the bank's ``default_timezone`` (the same zone consolidation and
+    reflect show the model, #6441): an agent reads ``occurred_start`` to answer "when",
+    and a UTC value is a date off around midnight for every bank east or west of it.
     """
 
     results: list[McpRecallFact]
@@ -1390,12 +1419,15 @@ class McpRecallResult(RecallResult):
     contexts: dict[str, str] = Field(default_factory=dict, description="Each distinct context, by key")
 
     @classmethod
-    def from_recall(cls, result: RecallResult) -> "McpRecallResult":
+    def from_recall(cls, result: RecallResult, tz: tzinfo = UTC) -> "McpRecallResult":
         refs: dict[str, str] = {}
 
         def compact(fact: MemoryFact) -> McpRecallFact:
             ref = refs.setdefault(fact.context, f"c{len(refs) + 1}") if fact.context else None
-            return McpRecallFact(**fact.model_dump(), context_ref=ref)
+            data = fact.model_dump()
+            for name in ("occurred_start", "occurred_end", "mentioned_at"):
+                data[name] = _in_zone(data[name], tz)
+            return McpRecallFact(**data, context_ref=ref)
 
         results = [compact(fact) for fact in result.results]
         source_facts = (
@@ -1545,11 +1577,12 @@ def _register_recall(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig)
                     recall_kwargs["dedup"] = rerank_options.dedup
 
                 recall_result = await memory.recall_async(**recall_kwargs)
+                tz = await _bank_timezone(memory, target_bank, config)
 
                 # Compact, as FastMCP already sends the session-bank copy's dict. This
                 # used indent=2, which was about a fifth of a recall response that
                 # lands whole in the calling agent's context.
-                return McpRecallResult.from_recall(recall_result).model_dump_json()
+                return McpRecallResult.from_recall(recall_result, tz=tz).model_dump_json()
             except OperationValidationError as e:
                 logger.warning(f"Recall rejected: {e}")
                 return json.dumps({"error": str(e), "results": []})
@@ -1682,8 +1715,9 @@ def _register_recall(mcp: FastMCP, memory: MemoryEngine, config: MCPToolsConfig)
                     recall_kwargs["dedup"] = rerank_options.dedup
 
                 recall_result = await memory.recall_async(**recall_kwargs)
+                tz = await _bank_timezone(memory, target_bank, config)
 
-                return McpRecallResult.from_recall(recall_result).model_dump()
+                return McpRecallResult.from_recall(recall_result, tz=tz).model_dump()
             except OperationValidationError as e:
                 logger.warning(f"Recall rejected: {e}")
                 return {"error": str(e), "results": []}
